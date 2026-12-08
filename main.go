@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"runtime/debug"
 	"slices"
@@ -265,10 +266,14 @@ func billSources(ctx context.Context, c common, list string) ([]Source, error) {
 		// Cost Explorer is global; the SDK picks its endpoint for the
 		// partition. A region is still needed to sign in through roles.
 		cfg, err := c.load(ctx, config.WithDefaultRegion("us-east-1"))
+		configured := !auto || *c.profile != ""
+		if err == nil && !configured {
+			configured, err = awsConfigured(ctx, cfg)
+		}
 		switch {
 		case err != nil:
 			out = append(out, brokenSource{"AWS", err})
-		case !auto || *c.profile != "" || awsConfigured(ctx, cfg):
+		case configured:
 			out = append(out, awsSource{costexplorer.NewFromConfig(cfg)})
 		}
 	}
@@ -298,21 +303,36 @@ func billSources(ctx context.Context, c common, list string) ([]Source, error) {
 // where they would come from rather than fetching them, so an expired
 // login shows up as a warning instead of AWS quietly dropping out. Only
 // the instance role, which every machine could have, needs a quick look.
-func awsConfigured(ctx context.Context, cfg aws.Config) bool {
-	if cfg.Credentials == nil {
-		return false
-	}
-	if p, ok := cfg.Credentials.(aws.CredentialProviderSource); ok {
-		for _, s := range p.ProviderSources() {
-			if s != aws.CredentialSourceIMDS {
-				return true
-			}
+//
+// AWS settings in the environment show AWS was meant to be used even when
+// they are incomplete, as with a key but no secret. AWS is then named in
+// the bill with what went wrong, rather than left out.
+func awsConfigured(ctx context.Context, cfg aws.Config) (bool, error) {
+	var meant string
+	for _, k := range []string{"AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE"} {
+		if os.Getenv(k) != "" {
+			meant = k
+			break
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	_, err := cfg.Credentials.Retrieve(ctx)
-	return err == nil
+	if cfg.Credentials != nil {
+		if p, ok := cfg.Credentials.(aws.CredentialProviderSource); ok {
+			for _, s := range p.ProviderSources() {
+				if s != aws.CredentialSourceIMDS {
+					return true, nil
+				}
+			}
+		}
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if _, err := cfg.Credentials.Retrieve(ctx); err == nil {
+			return true, nil
+		}
+	}
+	if meant != "" {
+		return true, fmt.Errorf("%s is set, but no complete AWS credentials were found", meant)
+	}
+	return false, nil
 }
 
 func runWaste(args []string) error {
@@ -322,6 +342,9 @@ func runWaste(args []string) error {
 	minUSD := fs.Float64("min", 1, "hide items worth less than this many dollars a month")
 	if err := c.parse(fs, args); err != nil {
 		return err
+	}
+	if math.IsNaN(*minUSD) || math.IsInf(*minUSD, 0) {
+		return fmt.Errorf("-min must be a number of dollars, not %v", *minUSD)
 	}
 
 	ctx := context.Background()
@@ -357,14 +380,17 @@ func runWaste(args []string) error {
 		ran += n
 	}
 
+	if ran == 0 {
+		// A report would read as a clean account; there is nothing to show.
+		for _, w := range warnings {
+			fmt.Fprintln(os.Stderr, "whatspend: warning:", clean(w))
+		}
+		return errors.New("no check could run")
+	}
 	if err := buildReport(findings, warnings, *minUSD).write(os.Stdout, *c.format); err != nil {
 		return err
 	}
-	err = finish(c, warnings)
-	if ran == 0 {
-		return errors.New("no check could run; see the warnings")
-	}
-	return err
+	return finish(c, warnings)
 }
 
 func resolveRegions(ctx context.Context, cfg aws.Config, flagValue string) ([]string, error) {
@@ -390,6 +416,9 @@ func resolveRegions(ctx context.Context, cfg aws.Config, flagValue string) ([]st
 		if r = strings.ToLower(strings.TrimSpace(r)); r != "" && !slices.Contains(out, r) {
 			out = append(out, r)
 		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no regions given")
 	}
 	return out, nil
 }

@@ -15,7 +15,7 @@ Vendors: **AWS**, **Anthropic** (Claude), **OpenAI** and **Cursor**.
 $ whatspend bill
 Last 4 weeks (2026-11-13 to 2026-12-10): $5,285. That is $900 more than the 4 weeks before (+21%).
 Covers: AWS (3 accounts).
-This month so far: $2,500 over 10 days. At the recent daily rate the month ends near $7,750; last month was $3,600.
+December so far: $2,500 over 10 days. At the recent daily rate it ends near $7,750; November came to $3,600.
 Daily spend: ▁▁▁▁▁▁▁▃▃▃▃▃▅▃▃▃▃▃██████████  lowest $100, highest $250 on 2026-12-01.
 
 WHERE THE MONEY GOES
@@ -121,12 +121,16 @@ your key somewhere else.
 - The bill ends with the day before yesterday (UTC), because vendors take
   up to a day to finish billing a day. Recent days can still rise a little;
   when Anthropic reports that it has not finished a day, the report says so.
-- This month so far, and where the month ends at the recent daily rate.
+- The month so far, and where it ends at the recent daily rate. On the
+  1st, the bill still ends in the month before, so the report names the
+  months it means.
 - The services that cost the most, and those that changed. A change counts
   when it is at least $1 and at least 2% of the larger of the two periods.
 - For each change, the line items that drove it, and when it started
   ("since 2026-11-20") or whether one day explains most of it
-  ("mostly on 2026-11-25").
+  ("mostly on 2026-11-25"). When the days show no clear start, as with a
+  gradual climb, a cost that pauses at weekends or a change only a few
+  days old, no date is given rather than a guess.
 
 AWS figures are amortized: upfront payments for Savings Plans and Reserved
 Instances are spread over the days they cover, the way they are used.
@@ -185,15 +189,23 @@ jobs:
         with:
           go-version: "1.27"
       - run: go install github.com/whatspend/whatspend@latest
-      - run: whatspend bill -format md -strict >> "$GITHUB_STEP_SUMMARY"
+      - run: whatspend bill -vendors openai,cursor -format md -strict >> "$GITHUB_STEP_SUMMARY"
         env:
           OPENAI_ADMIN_KEY: ${{ secrets.OPENAI_ADMIN_KEY }}
           CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
 ```
 
+Name the vendors with `-vendors` in CI. Without it, a runner that has
+AWS credentials of its own, such as a self-hosted runner on EC2 with an
+instance role, adds AWS to the bill, and `-strict` fails the job if that
+role cannot read Cost Explorer.
+
 `-format json` gives every figure in the report. Every field is always
-present: lists are empty rather than missing, and `projected_month_usd` is
-`null` on the first day of a month.
+present: lists are empty rather than missing. `month` names the month the
+month figures describe, and `projected_month_usd` is `null` when none of
+that month is billed yet (on the 2nd, UTC). In `waste`, `hidden_items` and
+`hidden_usd` count what `-min` left out, and `hidden_upper_bound_usd` is
+the part of that which is a ceiling.
 
 ## Building from source
 

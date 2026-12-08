@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 )
@@ -59,12 +61,24 @@ type report struct {
 	MonthlyUSD float64   `json:"monthly_usd"`
 	// UpperBoundUSD is the part of MonthlyUSD that is a ceiling.
 	UpperBoundUSD float64 `json:"upper_bound_usd"`
+	// Items worth less than MinUSD a month are left out and counted here.
+	MinUSD              float64 `json:"min_usd"`
+	HiddenItems         int     `json:"hidden_items"`
+	HiddenUSD           float64 `json:"hidden_usd"`
+	HiddenUpperBoundUSD float64 `json:"hidden_upper_bound_usd"`
 }
 
 func buildReport(findings []Finding, warnings []string, minUSD float64) report {
-	r := report{Findings: []Finding{}, Warnings: append([]string{}, warnings...)}
+	r := report{Findings: []Finding{}, Warnings: append([]string{}, warnings...), MinUSD: minUSD}
 	for _, f := range findings {
 		if f.MonthlyUSD < minUSD {
+			if f.MonthlyUSD > 0 {
+				r.HiddenItems++
+				r.HiddenUSD += f.MonthlyUSD
+				if f.UpperBound {
+					r.HiddenUpperBoundUSD += f.MonthlyUSD
+				}
+			}
 			continue
 		}
 		r.Findings = append(r.Findings, f)
@@ -104,28 +118,68 @@ func (r report) write(w io.Writer, format string) error {
 }
 
 func (r report) headline() string {
-	if len(r.Findings) == 0 {
-		if len(r.Warnings) > 0 {
-			return "No savings found by the checks that ran."
+	var s string
+	if len(r.Findings) > 0 {
+		s = fmt.Sprintf("Estimated savings: %s a month (%s a year) from %s.",
+			usd(r.MonthlyUSD), usd(r.MonthlyUSD*12), items(len(r.Findings), "item"))
+		if r.UpperBoundUSD > 0 {
+			s += fmt.Sprintf(" %s of the monthly figure is a ceiling, marked \"up to\".", usd(r.UpperBoundUSD))
 		}
-		return "No savings found by these checks."
+	} else {
+		by := "these checks"
+		if len(r.Warnings) > 0 {
+			by = "the checks that ran"
+		}
+		s = fmt.Sprintf("No savings found by %s.", by)
+		if r.HiddenItems > 0 {
+			s = fmt.Sprintf("Nothing worth %s a month or more found by %s.", minText(r.MinUSD), by)
+		}
 	}
-	s := fmt.Sprintf("Estimated savings: %s a month (%s a year) from %d items.",
-		usd(r.MonthlyUSD), usd(r.MonthlyUSD*12), len(r.Findings))
-	if r.UpperBoundUSD > 0 {
-		s += fmt.Sprintf(" %s of the monthly figure is a ceiling, marked \"up to\".", usd(r.UpperBoundUSD))
+	if r.HiddenItems > 0 {
+		// Rounded down, so a total just under -min never prints as -min.
+		shown := math.Floor(r.HiddenUSD*100+1e-6) / 100
+		if shown >= 10 {
+			shown = math.Floor(shown)
+		}
+		hidden := "less than a cent"
+		if shown > 0 {
+			hidden = amount(Finding{MonthlyUSD: shown, UpperBound: r.HiddenUpperBoundUSD > 0})
+		}
+		s += fmt.Sprintf(" %s worth %s a month in all left out by -min.", items(r.HiddenItems, "smaller item"), hidden)
 	}
 	return s
 }
 
+// minText prints the -min threshold as given: usd would round 12.5 to $12.
+func minText(v float64) string {
+	if v == math.Trunc(v) {
+		return usd(v)
+	}
+	return "$" + strconv.FormatFloat(v, 'f', -1, 64)
+}
+
+// items says "1 item" or "3 items".
+func items(n int, what string) string {
+	if n == 1 {
+		return "1 " + what
+	}
+	return fmt.Sprintf("%d %ss", n, what)
+}
+
 const priceNote = "Figures use us-east-1 list prices and ignore discounts, so treat them as estimates."
 
-// groups returns per-check totals in checkOrder.
-func (r report) groups() (keys []string, count map[string]int, total map[string]float64) {
-	count, total = map[string]int{}, map[string]float64{}
+// groups returns per-check totals in checkOrder. A total that includes a
+// ceiling is itself a ceiling and reads "up to".
+func (r report) groups() (keys []string, count map[string]int, total map[string]string) {
+	count, sum, ceiling := map[string]int{}, map[string]float64{}, map[string]bool{}
 	for _, f := range r.Findings {
 		count[f.Check]++
-		total[f.Check] += f.MonthlyUSD
+		sum[f.Check] += f.MonthlyUSD
+		ceiling[f.Check] = ceiling[f.Check] || f.UpperBound
+	}
+	total = map[string]string{}
+	for k, v := range sum {
+		total[k] = amount(Finding{MonthlyUSD: v, UpperBound: ceiling[k]})
 	}
 	for _, k := range checkOrder {
 		if count[k] > 0 {
@@ -157,7 +211,7 @@ func (r report) writeText(w io.Writer) {
 		fmt.Fprintln(w, "\nWhat to do")
 		keys, count, total := r.groups()
 		for _, k := range keys {
-			fmt.Fprintf(w, "\n%s (%d, %s a month, %s risk)\n  %s\n", info[k].Title, count[k], usd(total[k]), info[k].Risk, info[k].Fix)
+			fmt.Fprintf(w, "\n%s (%d, %s a month, %s risk)\n  %s\n", info[k].Title, count[k], total[k], info[k].Risk, info[k].Fix)
 		}
 	}
 	for _, warn := range r.Warnings {
@@ -171,7 +225,7 @@ func (r report) writeMarkdown(w io.Writer) {
 		fmt.Fprintf(w, "\n%s\n\n## Summary\n\n| What | Items | Per month | Risk |\n|---|---|---|---|\n", priceNote)
 		keys, count, total := r.groups()
 		for _, k := range keys {
-			fmt.Fprintf(w, "| %s | %d | %s | %s |\n", info[k].Title, count[k], usd(total[k]), info[k].Risk)
+			fmt.Fprintf(w, "| %s | %d | %s | %s |\n", info[k].Title, count[k], total[k], info[k].Risk)
 		}
 		fmt.Fprint(w, "\n## What to do\n")
 		for _, k := range keys {

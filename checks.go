@@ -145,6 +145,12 @@ func checkDisks(ctx context.Context, c clients, now time.Time) ([]Finding, error
 	// Volumes already counted under a stopped server, so the gp2 check
 	// below does not count the same money twice.
 	counted := map[string]bool{}
+	type stoppedServer struct {
+		inst  ec2types.Instance
+		since string
+	}
+	var stopped []stoppedServer
+	reported := map[string]bool{}
 
 	ip := ec2.NewDescribeInstancesPaginator(c.ec2, &ec2.DescribeInstancesInput{
 		Filters: []ec2types.Filter{{Name: aws.String("instance-state-name"), Values: []string{"stopped"}}},
@@ -167,58 +173,94 @@ func checkDisks(ctx context.Context, c clients, now time.Time) ([]Finding, error
 				if since == "" {
 					continue
 				}
-				var cost float64
-				var gb int32
-				exact := true
-				for _, bd := range inst.BlockDeviceMappings {
-					if bd.Ebs == nil {
-						continue
-					}
-					id := aws.ToString(bd.Ebs.VolumeId)
-					if v, ok := vols[id]; ok {
-						usd, known := volumeMonthly(v)
-						cost += usd
-						exact = exact && known
-						gb += aws.ToInt32(v.Size)
-						counted[id] = true
-					}
-				}
-				out = append(out, Finding{
-					Check:      "stopped-instance",
-					Resource:   aws.ToString(inst.InstanceId),
-					Detail:     fmt.Sprintf("stopped %s, still paying for %d GB of disk", since, gb),
-					MonthlyUSD: cost,
-					UpperBound: !exact,
-				})
+				stopped = append(stopped, stoppedServer{inst, since})
+				reported[aws.ToString(inst.InstanceId)] = true
 			}
 		}
+	}
+
+	// A disk shared by several servers (Multi-Attach) counts once, and
+	// not at all while a server that is not reported here still uses it.
+	onlyReported := func(v ec2types.Volume) bool {
+		for _, a := range v.Attachments {
+			if !reported[aws.ToString(a.InstanceId)] {
+				return false
+			}
+		}
+		return true
+	}
+	for _, s := range stopped {
+		var cost float64
+		var gb int32
+		exact := true
+		for _, bd := range s.inst.BlockDeviceMappings {
+			if bd.Ebs == nil {
+				continue
+			}
+			id := aws.ToString(bd.Ebs.VolumeId)
+			v, ok := vols[id]
+			if !ok || counted[id] || !onlyReported(v) {
+				continue
+			}
+			usd, ceiling := volumeMonthly(v)
+			cost += usd
+			exact = exact && ceiling == ""
+			gb += aws.ToInt32(v.Size)
+			counted[id] = true
+		}
+		detail := fmt.Sprintf("stopped %s, still paying for %d GB of disk", s.since, gb)
+		if group := autoScalingGroup(s.inst); group != "" {
+			detail += fmt.Sprintf("; it belongs to Auto Scaling group %s, so change the group instead of terminating it, or it will be replaced", group)
+		}
+		out = append(out, Finding{
+			Check:      "stopped-instance",
+			Resource:   aws.ToString(s.inst.InstanceId),
+			Detail:     detail,
+			MonthlyUSD: cost,
+			UpperBound: !exact,
+		})
 	}
 
 	for id, v := range vols {
 		switch {
 		case v.State == ec2types.VolumeStateAvailable:
-			usd, known := volumeMonthly(v)
+			usd, ceiling := volumeMonthly(v)
 			detail := fmt.Sprintf("%d GB %s disk not attached to any server", aws.ToInt32(v.Size), v.VolumeType)
-			if !known {
-				detail += "; whatspend has no price for this type, so the figure is a ceiling"
+			if ceiling != "" {
+				detail += "; " + ceiling + ", so the figure is a ceiling"
 			}
 			out = append(out, Finding{
 				Check:      "unattached-volume",
 				Resource:   id,
 				Detail:     detail,
 				MonthlyUSD: usd,
-				UpperBound: !known,
+				UpperBound: ceiling != "",
 			})
 		case v.VolumeType == ec2types.VolumeTypeGp2 && !counted[id]:
-			out = append(out, Finding{
-				Check:      "gp2-volume",
-				Resource:   id,
-				Detail:     fmt.Sprintf("%d GB disk on the older gp2 type", aws.ToInt32(v.Size)),
-				MonthlyUSD: gp3Saving(float64(aws.ToInt32(v.Size))),
-			})
+			// Under about 6 GB, and from 171 to 249 GB, gp3 at the same
+			// speed costs as much or more: nothing to save.
+			if saving := gp3Saving(float64(aws.ToInt32(v.Size))); saving > 0 {
+				out = append(out, Finding{
+					Check:      "gp2-volume",
+					Resource:   id,
+					Detail:     fmt.Sprintf("%d GB disk on the older gp2 type", aws.ToInt32(v.Size)),
+					MonthlyUSD: saving,
+				})
+			}
 		}
 	}
 	return out, missed.err()
+}
+
+// autoScalingGroup names the Auto Scaling group a server belongs to, if
+// any. The group starts a replacement for a server that is terminated.
+func autoScalingGroup(inst ec2types.Instance) string {
+	for _, t := range inst.Tags {
+		if aws.ToString(t.Key) == "aws:autoscaling:groupName" {
+			return clean(aws.ToString(t.Value))
+		}
+	}
+	return ""
 }
 
 // stoppedSince says how long a stopped server has been stopped, as
@@ -281,6 +323,46 @@ func checkAddresses(ctx context.Context, c clients, _ time.Time) ([]Finding, err
 	return out, nil
 }
 
+// natTraffic adds up what a NAT gateway sent in the idle window; seen
+// reports whether CloudWatch had any figures. A regional gateway reports
+// its traffic once for each Availability Zone it serves.
+func natTraffic(ctx context.Context, cw cwAPI, gw ec2types.NatGateway, now time.Time) (sent float64, seen bool, err error) {
+	id := cwtypes.Dimension{Name: aws.String("NatGatewayId"), Value: gw.NatGatewayId}
+	queries := [][]cwtypes.Dimension{{id}}
+	if gw.AvailabilityMode == ec2types.AvailabilityModeRegional {
+		queries = nil
+		zones := map[string]bool{}
+		for _, a := range gw.NatGatewayAddresses {
+			if z := aws.ToString(a.AvailabilityZone); z != "" && !zones[z] {
+				zones[z] = true
+				queries = append(queries, []cwtypes.Dimension{id, {Name: aws.String("AvailabilityZone"), Value: aws.String(z)}})
+			}
+		}
+		if len(queries) == 0 {
+			return 0, false, fmt.Errorf("%s: regional NAT gateway lists no zones", aws.ToString(gw.NatGatewayId))
+		}
+	}
+	for _, dims := range queries {
+		stats, err := cw.GetMetricStatistics(ctx, &cloudwatch.GetMetricStatisticsInput{
+			Namespace:  aws.String("AWS/NATGateway"),
+			MetricName: aws.String("BytesOutToDestination"),
+			Dimensions: dims,
+			StartTime:  aws.Time(now.Add(-natIdleWindow)),
+			EndTime:    aws.Time(now),
+			Period:     aws.Int32(86400),
+			Statistics: []cwtypes.Statistic{cwtypes.StatisticSum},
+		})
+		if err != nil {
+			return 0, false, err
+		}
+		for _, dp := range stats.Datapoints {
+			sent += aws.ToFloat64(dp.Sum)
+			seen = true
+		}
+	}
+	return sent, seen, nil
+}
+
 func checkNATGateways(ctx context.Context, c clients, now time.Time) ([]Finding, error) {
 	var out []Finding
 	var missed partial
@@ -297,24 +379,18 @@ func checkNATGateways(ctx context.Context, c clients, now time.Time) ([]Finding,
 			if gw.CreateTime != nil && now.Sub(*gw.CreateTime) < natIdleWindow {
 				continue
 			}
-			stats, err := c.cw.GetMetricStatistics(ctx, &cloudwatch.GetMetricStatisticsInput{
-				Namespace:  aws.String("AWS/NATGateway"),
-				MetricName: aws.String("BytesOutToDestination"),
-				Dimensions: []cwtypes.Dimension{{Name: aws.String("NatGatewayId"), Value: gw.NatGatewayId}},
-				StartTime:  aws.Time(now.Add(-natIdleWindow)),
-				EndTime:    aws.Time(now),
-				Period:     aws.Int32(86400),
-				Statistics: []cwtypes.Statistic{cwtypes.StatisticSum},
-			})
+			sent, seen, err := natTraffic(ctx, c.cw, gw, now)
 			if err != nil {
 				missed.add(err)
 				continue
 			}
-			var bytes float64
-			for _, dp := range stats.Datapoints {
-				bytes += aws.ToFloat64(dp.Sum)
+			if sent > 0 {
+				continue
 			}
-			if bytes > 0 {
+			if !seen && gw.AvailabilityMode == ec2types.AvailabilityModeRegional {
+				// No figures at all may mean the zones did not match what
+				// CloudWatch uses; better to say so than call it idle.
+				missed.add(fmt.Errorf("%s: no traffic figures found for this regional NAT gateway", aws.ToString(gw.NatGatewayId)))
 				continue
 			}
 			out = append(out, Finding{

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"strings"
 	"testing"
 	"time"
@@ -129,11 +130,56 @@ func TestBuildBill(t *testing.T) {
 
 func TestFirstOfMonthHasNoProjection(t *testing.T) {
 	b := buildBill(vendorSpend{daily: dailySeries{svcKey{"x", "x"}: {"2026-11-30": 100}}}, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
-	if b.MonthDays != 0 || b.Projected != nil || b.LastMonth != 100 {
+	if b.Month != "2026-12" || b.MonthDays != 0 || b.Projected != nil || b.LastMonth != 100 {
 		t.Errorf("got %+v", b)
 	}
-	if !strings.Contains(b.monthLine(), "Last month: $100") {
-		t.Errorf("month line = %q", b.monthLine())
+	if got := b.monthLine(); got != "November came to $100." {
+		t.Errorf("month line = %q", got)
+	}
+}
+
+// Run on the 1st, the bill ends on the 29th of the month before, so the
+// month figures are about that month and say so.
+func TestRunOnFirstOfMonth(t *testing.T) {
+	src := dailySource{fakeSource{vendor: "AWS", cur: map[itemKey]float64{{"Support", "x"}: 10}}, 10}
+	b, err := fetchBill(context.Background(), []Source{src}, time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.To != "2026-11-29" || b.Month != "2026-11" || b.MonthDays != 29 {
+		t.Errorf("to %s, month %s, %d days", b.To, b.Month, b.MonthDays)
+	}
+	if got := b.monthLine(); got != "November so far: $290 over 29 days. At the recent daily rate it ends near $300; October came to $310." {
+		t.Errorf("month line = %q", got)
+	}
+}
+
+// dailySource adds a flat daily series to a fake source.
+type dailySource struct {
+	fakeSource
+	perDay float64
+}
+
+func (d dailySource) Spend(ctx context.Context, w window) (spend, error) {
+	s, err := d.fakeSource.Spend(ctx, w)
+	s.daily = map[string]map[string]float64{"Support": {}}
+	for t := w.from; t.Before(w.end); t = t.AddDate(0, 0, 1) {
+		s.daily["Support"][t.Format(isoDate)] = d.perDay
+	}
+	return s, err
+}
+
+// Lines that dropped to nothing are hidden, and must not use up the room
+// for the lines that are shown.
+func TestTopServicesSkipsHiddenLines(t *testing.T) {
+	cur := map[usageKey]float64{awsKey("A", "x"): 500, awsKey("Refunds", "y"): -40}
+	prev := map[usageKey]float64{}
+	for i := range 10 {
+		prev[awsKey(fmt.Sprintf("Gone %d", i), "z")] = 5
+	}
+	b := buildBill(vendorSpend{cur: cur, prev: prev}, billDay)
+	if len(b.Services) != 2 || b.Services[1].Name != "Refunds" || b.OtherCount != 0 {
+		t.Errorf("services = %+v, %d other", b.Services, b.OtherCount)
 	}
 }
 
@@ -176,7 +222,7 @@ func TestBillOutput(t *testing.T) {
 	for _, want := range []string{
 		"Last 4 weeks (2026-11-13 to 2026-12-10): $5,285. That is $900 more than the 4 weeks before (+21%).",
 		"Covers: AWS (3 accounts).",
-		"This month so far: $2,500 over 10 days. At the recent daily rate the month ends near $7,750; last month was $3,600.",
+		"December so far: $2,500 over 10 days. At the recent daily rate it ends near $7,750; November came to $3,600.",
 		"lowest $100, highest $250 on 2026-12-01.",
 		"EC2 extras (disks, NAT, data transfer): up $1,150 (+135%), since 2026-11-20",
 		"Some New Service: up $50 (new), mostly on 2026-11-25",
@@ -222,6 +268,9 @@ func TestBillJSONShape(t *testing.T) {
 	if p, ok := got["projected_month_usd"]; !ok || p != nil {
 		t.Errorf("projected_month_usd = %#v, want null", p)
 	}
+	if got["month"] != "2026-12" {
+		t.Errorf("month = %#v", got["month"])
+	}
 
 	buf.Reset()
 	if err := billFixture().write(&buf, "json"); err != nil {
@@ -235,8 +284,9 @@ func TestBillJSONShape(t *testing.T) {
 // Names come from vendors, so they must not be able to break the output.
 func TestHostileNames(t *testing.T) {
 	src := fakeSource{vendor: "AWS", cur: map[itemKey]float64{
-		{"Evil | Service\n# injected", "item\x1b[31m"}: 100,
-		{"Refunds", "returned"}:                        -40,
+		{"Evil | Service\n# injected", "item\x1b[31m"}:                               100,
+		{"Refunds", "returned"}:                                                      -40,
+		{"![](https://example.invalid/p.png)", "[log in](https://example.invalid/)"}: 50,
 	}}
 	b, err := fetchBill(context.Background(), []Source{src}, billDay)
 	if err != nil {
@@ -259,6 +309,9 @@ func TestHostileNames(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), `Evil \| Service`) {
 		t.Errorf("pipe not escaped in markdown:\n%s", buf.String())
+	}
+	if !strings.Contains(buf.String(), `\!\[\](https://example.invalid/p.png)`) || !strings.Contains(buf.String(), `\[log in\](https://example.invalid/)`) {
+		t.Errorf("image or link syntax not escaped in markdown:\n%s", buf.String())
 	}
 }
 
@@ -482,8 +535,10 @@ func TestTiming(t *testing.T) {
 		}
 		return out
 	}
+	// start is a Friday, so day d falls on a weekend when d mod 7 is 1 or 2.
+	weekend := func(d int) bool { r := ((d % 7) + 7) % 7; return r == 1 || r == 2 }
 	weekly := func(d int) float64 {
-		if ((d%7)+7)%7 >= 5 {
+		if weekend(d) {
 			return 50
 		}
 		return 120
@@ -499,6 +554,21 @@ func TestTiming(t *testing.T) {
 			}
 			return 100
 		}, -1280, "since 2026-11-25"},
+		// A rise three days old, after a raised day the week before, has
+		// no clear start; its newest day is not a one-day event either.
+		"recent rise after a raised day": {func(d int) float64 {
+			switch {
+			case d < 0 && d%2 == 0:
+				return 95
+			case d < 0:
+				return 105
+			case d == 20:
+				return 106
+			case d >= 25:
+				return []float64{122, 126, 132}[d-25]
+			}
+			return 99
+		}, 62, ""},
 		"shift on the first day": {func(d int) float64 {
 			if d >= 0 {
 				return 200
@@ -540,9 +610,73 @@ func TestTiming(t *testing.T) {
 		// Day-to-day noise around a flat level has no date either.
 		"noise":   {func(d int) float64 { return 1000 + 15*float64(((d*7919)%5+5)%5-2) }, 3, ""},
 		"no data": {func(int) float64 { return 0 }, -300, ""},
+		// A cost that runs on weekdays only, from Wednesday 2 December.
+		// The quiet weekend ends the run on Monday 7 December, which would
+		// be a wrong date: no date is given instead.
+		"weekday-only cost": {func(d int) float64 {
+			if d >= 19 && !weekend(d) {
+				return 100
+			}
+			return 0
+		}, 700, ""},
+		"weekly pattern with a step": {func(d int) float64 {
+			if d >= 19 {
+				return weekly(d) + 60
+			}
+			return weekly(d)
+		}, 540, ""},
+		"busy weekdays, empty weekends, with a step": {func(d int) float64 {
+			v := 200.0
+			if weekend(d) {
+				v = 0
+			}
+			if d >= 19 {
+				v += 60
+			}
+			return v
+		}, 540, ""},
+		// Begun on the Tuesday before the period: no date in the period.
+		"weekday cost begun before the period": {func(d int) float64 {
+			if d >= -3 && !weekend(d) {
+				return 100
+			}
+			return 0
+		}, 1700, ""},
 	} {
 		if got := timing(series(c.cost), start, c.change); got != c.want {
 			t.Errorf("%s: timing = %q, want %q", name, got, c.want)
+		}
+	}
+
+	// A period that opens on a Monday, for a weekday cost begun on the
+	// Wednesday before: the weekend between must not hide the earlier
+	// days and date the cost to the Monday.
+	monday := time.Date(2026, 11, 16, 0, 0, 0, 0, time.UTC)
+	perDay := map[string]float64{}
+	for i := -days; i < days; i++ {
+		d := monday.AddDate(0, 0, i)
+		if !d.Before(time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC)) && d.Weekday() != time.Saturday && d.Weekday() != time.Sunday {
+			perDay[d.Format(isoDate)] = 100
+		}
+	}
+	if got := timing(perDay, monday, 2000); got != "" {
+		t.Errorf("cost begun before a Monday period: timing = %q, want none", got)
+	}
+
+	// A steady climb with ordinary day-to-day noise has no start date.
+	for seed := range uint64(40) {
+		r := rand.New(rand.NewPCG(seed, 1))
+		climb := series(func(d int) float64 { return 100 * (1 + 0.01*float64(d+days)) * (1 + 0.1*r.NormFloat64()) })
+		var change float64
+		for i := -days; i < days; i++ {
+			v := climb[start.AddDate(0, 0, i).Format(isoDate)]
+			if i < 0 {
+				v = -v
+			}
+			change += v
+		}
+		if got := timing(climb, start, change); got != "" {
+			t.Errorf("noisy climb, seed %d: timing = %q, want none", seed, got)
 		}
 	}
 }

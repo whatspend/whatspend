@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -97,7 +98,7 @@ func (a anthropicSource) span(ctx context.Context, span [2]time.Time) (out []cha
 			// Amounts are decimal strings in cents, after discounts and
 			// before credits.
 			cents, perr := strconv.ParseFloat(r.Cost.Amount, 64)
-			if perr != nil {
+			if perr != nil || math.IsNaN(cents) || math.IsInf(cents, 0) {
 				return nil, time.Time{}, fmt.Errorf("unreadable amount %q", r.Cost.Amount)
 			}
 			if c := r.Cost.Currency; c != "" && !strings.EqualFold(c, "usd") {

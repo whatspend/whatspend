@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"text/tabwriter"
+	"time"
 )
 
 const (
@@ -107,12 +108,16 @@ func (b Bill) headline() string {
 	return s
 }
 
+// monthLine names the months, because on the 1st the bill's month is
+// still the month before.
 func (b Bill) monthLine() string {
+	month, _ := time.Parse("2006-01", b.Month)
+	before := month.AddDate(0, -1, 0).Month()
 	if b.Projected == nil {
-		return fmt.Sprintf("Last month: %s.", usd(b.LastMonth))
+		return fmt.Sprintf("%s came to %s.", before, usd(b.LastMonth))
 	}
-	return fmt.Sprintf("This month so far: %s over %d days. At the recent daily rate the month ends near %s; last month was %s.",
-		usd(b.MonthToDate), b.MonthDays, usd(*b.Projected), usd(b.LastMonth))
+	return fmt.Sprintf("%s so far: %s over %d days. At the recent daily rate it ends near %s; %s came to %s.",
+		month.Month(), usd(b.MonthToDate), b.MonthDays, usd(*b.Projected), before, usd(b.LastMonth))
 }
 
 func (b Bill) dailyLine() string {
@@ -201,9 +206,13 @@ func (b Bill) writeText(w io.Writer) {
 	}
 }
 
-// md makes text safe inside a markdown table cell or list item.
+// md makes text safe inside a markdown table cell or list item, so a
+// name from a vendor cannot become an image, a link with text of its
+// choosing, or other markup. (A bare web address in a name can still be
+// shown as a link by renderers that link them.)
 func md(s string) string {
-	return strings.NewReplacer(`\`, `\\`, "|", `\|`, "*", `\*`, "_", `\_`, "`", "\\`", "<", "&lt;", ">", "&gt;").Replace(s)
+	return strings.NewReplacer(`\`, `\\`, "|", `\|`, "*", `\*`, "_", `\_`, "`", "\\`", "[", `\[`, "]", `\]`, "!", `\!`,
+		"<", "&lt;", ">", "&gt;").Replace(s)
 }
 
 func (b Bill) writeMarkdown(w io.Writer) {

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -74,7 +75,7 @@ func (c cursorSource) Spend(ctx context.Context, w window) (spend, error) {
 					continue
 				}
 				usd, err := strconv.ParseFloat(it.Pricing.Contracted, 64)
-				if err != nil {
+				if err != nil || math.IsNaN(usd) || math.IsInf(usd, 0) {
 					return spend{}, fmt.Errorf("unreadable amount %q", it.Pricing.Contracted)
 				}
 				if usd == 0 {

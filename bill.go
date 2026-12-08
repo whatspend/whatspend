@@ -136,6 +136,9 @@ type Bill struct {
 	Current  float64 `json:"current_usd"`
 	Previous float64 `json:"previous_usd"`
 
+	// Month is the month the month figures describe, as 2026-12. On the
+	// 1st it is still the month before, as the bill ends two days back.
+	Month       string  `json:"month"`
 	MonthToDate float64 `json:"month_to_date_usd"`
 	MonthDays   int     `json:"month_days_elapsed"`
 	// Projected is null when no day of the month is in yet.
@@ -267,6 +270,7 @@ func buildBill(u vendorSpend, end time.Time) Bill {
 	b := Bill{
 		From:      curStart.Format(isoDate),
 		To:        end.AddDate(0, 0, -1).Format(isoDate),
+		Month:     monthStart.Format("2006-01"),
 		MonthDays: end.Day() - 1,
 		Daily:     []DayCost{},
 		Vendors:   []VendorLine{},
@@ -331,10 +335,10 @@ func buildBill(u vendorSpend, end time.Time) Bill {
 		}
 		return byName(i, j)
 	})
-	for i, l := range lines {
+	for _, l := range lines {
 		switch {
 		case math.Abs(l.USD) < 0.005:
-		case i < topServices:
+		case len(b.Services) < topServices:
 			b.Services = append(b.Services, l)
 		default:
 			b.OtherCount++
@@ -480,8 +484,12 @@ func timing(perDay map[string]float64, curStart time.Time, change float64) strin
 	}
 	step /= week
 	if step > 0 && step > 3*spread/math.Sqrt(week) {
-		if start, ok := shiftStart(excess, prior, step, change); ok {
+		start, ok := shiftStart(excess, prior, step, change)
+		if ok {
 			return "since " + curStart.AddDate(0, 0, start).Format(isoDate)
+		}
+		if start < 0 {
+			return ""
 		}
 	}
 
@@ -509,7 +517,8 @@ func timing(perDay map[string]float64, curStart time.Time, change float64) strin
 }
 
 // shiftStart finds the first day of a level shift whose new level is
-// step above the old one.
+// step above the old one. A start of -1 means the cost did change but the
+// days show no clear start, so no date of any kind should be given.
 func shiftStart(excess []float64, prior func(int) float64, step, change float64) (int, bool) {
 	const week = 7
 	// The latest day can still be filling in, so a low last day does not
@@ -531,9 +540,6 @@ func shiftStart(excess []float64, prior func(int) float64, step, change float64)
 	var before float64
 	n := start
 	if start == 0 {
-		if prior(1) > step/2 {
-			return 0, false
-		}
 		for i := 1; i <= week; i++ {
 			before += prior(i)
 		}
@@ -543,8 +549,25 @@ func shiftStart(excess []float64, prior func(int) float64, step, change float64)
 			before += e
 		}
 	}
-	ok := end-start >= 3 && sum >= math.Abs(change)/2 && before/float64(n) < step/4
-	return start, ok
+	if end-start < 3 || sum < math.Abs(change)/2 || before/float64(n) >= step/4 {
+		return start, false
+	}
+	// A raised day in the week before start means the run broke on a
+	// quiet day, such as a weekend for a cost that runs on weekdays, and
+	// the shift began earlier or was never a clean step. No date beats a
+	// wrong one.
+	for i := start - week; i < start; i++ {
+		e := 0.0
+		if i >= 0 {
+			e = excess[i]
+		} else {
+			e = prior(-i)
+		}
+		if e > step/2 {
+			return -1, false
+		}
+	}
+	return start, true
 }
 
 func sortedItems(m map[itemKey]float64) []itemKey {

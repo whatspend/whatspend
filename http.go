@@ -42,7 +42,7 @@ func getJSON(req *http.Request, out any) error {
 			wait += time.Duration(rand.Int64N(int64(wait)/4 + 1))
 		}
 		if wait >= 5*time.Second {
-			fmt.Fprintf(os.Stderr, "whatspend: %s: %v; trying again in %s\n", req.URL.Host, err, wait.Round(time.Second))
+			fmt.Fprintf(os.Stderr, "whatspend: %s: %s; trying again in %s\n", req.URL.Host, clean(err.Error()), wait.Round(time.Second))
 		}
 		select {
 		case <-time.After(wait):

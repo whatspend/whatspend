@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -72,13 +73,21 @@ func (f fakeCW) GetMetricStatistics(_ context.Context, in *cloudwatch.GetMetricS
 	if f.fail[id] {
 		return nil, errors.New("Throttling")
 	}
+	// A regional NAT gateway is asked about once per zone.
+	key := id
+	switch {
+	case len(in.Dimensions) == 2 && aws.ToString(in.Dimensions[1].Name) == "AvailabilityZone":
+		key += "/" + aws.ToString(in.Dimensions[1].Value)
+	case len(in.Dimensions) != 1:
+		return nil, errors.New("unexpected CloudWatch dimensions")
+	}
 	span := in.EndTime.Sub(*in.StartTime)
 	out := &cloudwatch.GetMetricStatisticsOutput{}
 	switch {
 	case aws.ToString(in.Namespace) == "AWS/NATGateway" && aws.ToString(in.MetricName) == "BytesOutToDestination" &&
 		aws.ToString(in.Dimensions[0].Name) == "NatGatewayId" && span == natIdleWindow && aws.ToInt32(in.Period) == 86400 &&
 		in.Statistics[0] == cwtypes.StatisticSum:
-		if v, ok := f.natBytes[id]; ok {
+		if v, ok := f.natBytes[key]; ok {
 			out.Datapoints = []cwtypes.Datapoint{{Sum: aws.Float64(v)}}
 		}
 	case aws.ToString(in.Namespace) == "AWS/EC2" && aws.ToString(in.MetricName) == "CPUUtilization" &&
@@ -165,6 +174,10 @@ func fixture() clients {
 	fast.Iops, fast.Throughput = aws.Int32(4000), aws.Int32(200)
 	io2 := vol("vol-io2", 1000, ec2types.VolumeTypeIo2, ec2types.VolumeStateAvailable)
 	io2.Iops = aws.Int32(40000)
+	adaptive := vol("vol-adaptive", 100, ec2types.VolumeTypeGp3a, ec2types.VolumeStateAvailable)
+	adaptive.Iops, adaptive.Throughput = aws.Int32(3000), aws.Int32(125)
+	mystery := vol("vol-mystery", 100, ec2types.VolumeType("io9"), ec2types.VolumeStateAvailable)
+	mystery.Iops = aws.Int32(1000)
 	return clients{
 		ec2: fakeEC2{
 			vols: []ec2types.Volume{
@@ -174,8 +187,7 @@ func fixture() clients {
 				vol("vol-stopped", 200, ec2types.VolumeTypeGp2, ec2types.VolumeStateInUse),
 				vol("vol-recent", 50, ec2types.VolumeTypeGp3, ec2types.VolumeStateInUse),
 				vol("vol-loose-gp2", 100, ec2types.VolumeTypeGp2, ec2types.VolumeStateAvailable),
-				vol("vol-adaptive", 100, ec2types.VolumeTypeGp3a, ec2types.VolumeStateAvailable),
-				fast, io2,
+				fast, io2, adaptive, mystery,
 			},
 			insts: []ec2types.Instance{
 				stopped("i-old", "User initiated (2026-06-01 10:00:00 GMT)", old, "vol-stopped"),
@@ -234,15 +246,16 @@ func TestScanRegion(t *testing.T) {
 	}
 	lb := loadBalancerHourly * hoursPerMonth
 	want := map[string]float64{
-		"unattached-volume vol-loose":     8,                              // 100 GB gp3
-		"unattached-volume vol-loose-gp2": 10,                             // 100 GB gp2, not also a gp2 finding
-		"unattached-volume vol-fast":      8 + 1000*0.005 + 75*0.04,       // extra IOPS and throughput
-		"unattached-volume vol-io2":       125 + 32000*0.065 + 8000*0.046, // tiered IOPS
-		"unattached-volume vol-adaptive":  12.5,                           // no price known: a ceiling
-		"gp2-volume vol-gp2":              50 - 40 - 125*0.04,             // gp3 plus throughput to match
-		"stopped-instance i-old":          20,                             // 200 GB gp2, not also counted as gp2
-		"stopped-instance i-quiet":        0,                              // no CPU readings in a month
-		"idle-nat-gateway nat-idle":       32.85,                          // 730 h
+		"unattached-volume vol-loose":     8,                                // 100 GB gp3
+		"unattached-volume vol-loose-gp2": 10,                               // 100 GB gp2, not also a gp2 finding
+		"unattached-volume vol-fast":      8 + 1000*0.005 + 75*0.04,         // extra IOPS and throughput
+		"unattached-volume vol-io2":       125 + 32000*0.065 + 8000*0.046,   // tiered IOPS
+		"unattached-volume vol-adaptive":  100*0.08 + 3000*0.005 + 125*0.04, // gp3a includes no IOPS or throughput
+		"unattached-volume vol-mystery":   100*0.125 + 1000*0.065,           // no price known: the dearest rates
+		"gp2-volume vol-gp2":              50 - 40 - 125*0.04,               // gp3 plus throughput to match
+		"stopped-instance i-old":          20,                               // 200 GB gp2, not also counted as gp2
+		"stopped-instance i-quiet":        0,                                // no CPU readings in a month
+		"idle-nat-gateway nat-idle":       32.85,                            // 730 h
 		"unused-address 203.0.113.1":      3.65,
 		"empty-load-balancer lb-empty":    lb,
 		"empty-load-balancer lb-redirect": lb,
@@ -263,7 +276,10 @@ func TestScanRegion(t *testing.T) {
 			t.Errorf("unexpected finding %q", k)
 		}
 	}
-	if f := got["unattached-volume vol-adaptive"]; !f.UpperBound || !strings.Contains(f.Detail, "no price") {
+	if f := got["unattached-volume vol-adaptive"]; !f.UpperBound || !strings.Contains(f.Detail, "data stored") {
+		t.Errorf("gp3a disk = %+v", f)
+	}
+	if f := got["unattached-volume vol-mystery"]; !f.UpperBound || !strings.Contains(f.Detail, "no price") {
 		t.Errorf("unpriced disk = %+v", f)
 	}
 	if f := got["stopped-instance i-quiet"]; f.Detail != "stopped for over 30 days, still paying for 0 GB of disk" {
@@ -363,13 +379,15 @@ func TestReport(t *testing.T) {
 
 	// The tiny log group and the stopped server with no disks fall under
 	// the -min of $1.
-	if len(r.Findings) != 13 {
-		t.Fatalf("got %d findings, want 13", len(r.Findings))
+	// The stopped server with no disks is worth nothing, so it is not
+	// counted as a hidden saving either.
+	if len(r.Findings) != 14 || r.HiddenItems != 1 {
+		t.Fatalf("got %d findings and %d hidden, want 14 and 1", len(r.Findings), r.HiddenItems)
 	}
 	if r.Findings[0].Resource != "vol-io2" {
 		t.Errorf("largest saving should come first, got %s", r.Findings[0].Resource)
 	}
-	if math.Abs(r.UpperBoundUSD-15.5) > 1e-6 {
+	if math.Abs(r.UpperBoundUSD-(28+77.5+3)) > 1e-6 {
 		t.Errorf("upper bound = %v", r.UpperBoundUSD)
 	}
 
@@ -387,7 +405,7 @@ func TestReport(t *testing.T) {
 
 	var b bytes.Buffer
 	r.write(&b, "text")
-	for _, s := range []string{"up to $3.00", "up to $12 ", "NAT gateways carrying no traffic (1, $33 a month, medium risk)"} {
+	for _, s := range []string{"up to $3.00", "up to $28 ", "up to $78 ", "(6, up to $", "1 smaller item worth less than a cent a month in all left out by -min", "NAT gateways carrying no traffic (1, $33 a month, medium risk)"} {
 		if !strings.Contains(b.String(), s) {
 			t.Errorf("text output missing %q:\n%s", s, b.String())
 		}
@@ -412,5 +430,124 @@ func TestUSD(t *testing.T) {
 		if got := usd(v); got != want {
 			t.Errorf("usd(%v) = %s, want %s", v, got, want)
 		}
+	}
+}
+
+func TestMinHidesEverything(t *testing.T) {
+	findings, _, _ := scanRegion(context.Background(), fixture(), "us-east-1", now)
+	h := buildReport(findings, nil, 100000).headline()
+	if !strings.HasPrefix(h, "Nothing worth $100,000 a month or more found by these checks. 15 smaller items worth up to $") {
+		t.Errorf("headline = %q", h)
+	}
+	// A hidden total just under -min must not print as -min, and -min
+	// prints as given.
+	for _, c := range []struct {
+		min, item float64
+		want      string
+	}{
+		{1, 0.9975, "Nothing worth $1.00 a month or more found by these checks. 1 smaller item worth $0.99 a month in all left out by -min."},
+		{12.5, 12.4, "Nothing worth $12.5 a month or more found by these checks. 1 smaller item worth $12 a month in all left out by -min."},
+		{100, 99.6, "Nothing worth $100 a month or more found by these checks. 1 smaller item worth $99 a month in all left out by -min."},
+	} {
+		r := buildReport([]Finding{{Check: "unused-address", Resource: "eipalloc-1", MonthlyUSD: c.item}}, nil, c.min)
+		if h := r.headline(); h != c.want {
+			t.Errorf("-min %v, item %v: headline = %q", c.min, c.item, h)
+		}
+	}
+	// With checks skipped, the headline must not read as a clean account.
+	h = buildReport(findings, []string{"us-east-1: skipped NAT gateways: AccessDenied"}, 100000).headline()
+	if !strings.HasPrefix(h, "Nothing worth $100,000 a month or more found by the checks that ran.") {
+		t.Errorf("headline with warnings = %q", h)
+	}
+}
+
+// A gp2 disk that would cost as much or more on gp3 is not a saving. At
+// 6 and 250 GB the two cost the same.
+func TestGP2WithNothingToSave(t *testing.T) {
+	var vols []ec2types.Volume
+	for _, gb := range []int32{6, 200, 250} {
+		vols = append(vols, vol(fmt.Sprintf("vol-%d", gb), gb, ec2types.VolumeTypeGp2, ec2types.VolumeStateInUse))
+	}
+	c := clients{ec2: fakeEC2{vols: vols}, cw: fakeCW{}}
+	found, err := checkDisks(context.Background(), c, now)
+	if err != nil || len(found) != 0 {
+		t.Errorf("findings = %+v, err %v", found, err)
+	}
+	if r := buildReport(found, nil, 1); r.HiddenItems != 0 || r.headline() != "No savings found by these checks." {
+		t.Errorf("report = %+v", r)
+	}
+}
+
+// A regional NAT gateway reports its traffic per zone; a query by its ID
+// alone finds nothing and must not make it look idle.
+func TestRegionalNATGateways(t *testing.T) {
+	old := now.Add(-60 * 24 * time.Hour)
+	regional := func(id string, zones ...string) ec2types.NatGateway {
+		gw := ec2types.NatGateway{
+			NatGatewayId: aws.String(id), State: ec2types.NatGatewayStateAvailable, CreateTime: &old,
+			AvailabilityMode: ec2types.AvailabilityModeRegional,
+		}
+		for _, z := range zones {
+			gw.NatGatewayAddresses = append(gw.NatGatewayAddresses, ec2types.NatGatewayAddress{AvailabilityZone: aws.String(z)})
+		}
+		return gw
+	}
+	c := clients{
+		ec2: fakeEC2{nats: []ec2types.NatGateway{
+			regional("nat-busy", "us-east-1a", "us-east-1b", "us-east-1b"),
+			regional("nat-idle", "us-east-1a"),
+			regional("nat-unknown", "us-east-1c"),
+			regional("nat-nozones"),
+		}},
+		cw: fakeCW{natBytes: map[string]float64{
+			"nat-busy/us-east-1a": 0, "nat-busy/us-east-1b": 5e8,
+			"nat-idle/us-east-1a": 0,
+		}},
+	}
+	found, err := checkNATGateways(context.Background(), c, now)
+	if len(found) != 1 || found[0].Resource != "nat-idle" {
+		t.Errorf("findings = %+v", found)
+	}
+	var p *partial
+	if !errors.As(err, &p) || p.missed != 2 {
+		t.Errorf("err = %v", err)
+	}
+}
+
+// A Multi-Attach disk shared by two stopped servers counts once, and one
+// that a running server still uses does not count. A server in an Auto
+// Scaling group gets advice that fits.
+func TestSharedDisks(t *testing.T) {
+	old := now.Add(-60 * 24 * time.Hour)
+	const reason = "User initiated (2026-06-01 10:00:00 GMT)"
+	shared := vol("vol-shared", 100, ec2types.VolumeTypeIo2, ec2types.VolumeStateInUse)
+	shared.Iops = aws.Int32(1000)
+	shared.Attachments = []ec2types.VolumeAttachment{{InstanceId: aws.String("i-a")}, {InstanceId: aws.String("i-b")}}
+	mixed := vol("vol-mixed", 50, ec2types.VolumeTypeIo2, ec2types.VolumeStateInUse)
+	mixed.Iops = aws.Int32(1000)
+	mixed.Attachments = []ec2types.VolumeAttachment{{InstanceId: aws.String("i-a")}, {InstanceId: aws.String("i-running")}}
+	b := stopped("i-b", reason, old, "vol-shared")
+	b.Tags = []ec2types.Tag{{Key: aws.String("aws:autoscaling:groupName"), Value: aws.String("web")}}
+	running := ec2types.Instance{InstanceId: aws.String("i-running"), State: &ec2types.InstanceState{Name: ec2types.InstanceStateNameRunning}}
+	c := clients{
+		ec2: fakeEC2{
+			vols:  []ec2types.Volume{shared, mixed},
+			insts: []ec2types.Instance{stopped("i-a", reason, old, "vol-shared", "vol-mixed"), b, running},
+		},
+		cw: fakeCW{},
+	}
+	found, err := checkDisks(context.Background(), c, now)
+	if err != nil || len(found) != 2 {
+		t.Fatalf("findings = %+v, err %v", found, err)
+	}
+	got := map[string]Finding{}
+	for _, f := range found {
+		got[f.Resource] = f
+	}
+	if f := got["i-a"]; math.Abs(f.MonthlyUSD-(100*0.125+1000*0.065)) > 1e-9 || !strings.Contains(f.Detail, "100 GB") {
+		t.Errorf("i-a = %+v", f)
+	}
+	if f := got["i-b"]; f.MonthlyUSD != 0 || !strings.Contains(f.Detail, "Auto Scaling group web") {
+		t.Errorf("i-b = %+v", f)
 	}
 }

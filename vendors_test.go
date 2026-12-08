@@ -462,6 +462,27 @@ func TestBillSources(t *testing.T) {
 		}
 	})
 
+	// Settings that show AWS was meant to be used keep it in the bill,
+	// with its error, even when they are incomplete.
+	t.Run("AWS set up only in part", func(t *testing.T) {
+		dir := isolateAWS(t)
+		t.Setenv("OPENAI_ADMIN_KEY", "b")
+		t.Setenv("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
+		sources, err := billSources(ctx, c, "")
+		if err != nil || vendorNames(sources) != "AWS,OpenAI" {
+			t.Fatalf("key without secret = %s, %v", vendorNames(sources), err)
+		}
+		if _, err := sources[0].Spend(ctx, testWindow); err == nil || !strings.Contains(err.Error(), "AWS_ACCESS_KEY_ID is set") {
+			t.Errorf("AWS error = %v", err)
+		}
+		t.Setenv("AWS_ACCESS_KEY_ID", "")
+		os.WriteFile(filepath.Join(dir, "config"), []byte("[profile work]\nregion = eu-west-1\n"), 0o600)
+		t.Setenv("AWS_PROFILE", "work")
+		if sources, err := billSources(ctx, c, ""); err != nil || vendorNames(sources) != "AWS,OpenAI" {
+			t.Errorf("profile with no credentials = %s, %v", vendorNames(sources), err)
+		}
+	})
+
 	t.Run("AWS from the environment or a profile", func(t *testing.T) {
 		dir := isolateAWS(t)
 		t.Setenv("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
@@ -497,8 +518,30 @@ func TestFlags(t *testing.T) {
 	if err := run([]string{"waste", "-h"}); !errors.Is(err, flag.ErrHelp) {
 		t.Errorf("help: %v", err)
 	}
+	if _, err := resolveRegions(context.Background(), aws.Config{}, " , "); err == nil {
+		t.Error("an empty region list was accepted")
+	}
 	got, _ := resolveRegions(context.Background(), aws.Config{}, "us-east-1, eu-west-1,US-EAST-1")
 	if strings.Join(got, ",") != "us-east-1,eu-west-1" {
 		t.Errorf("regions = %v", got)
+	}
+}
+
+// strconv.ParseFloat accepts NaN and Inf, which would break every total.
+func TestNonFiniteAmountsAreRefused(t *testing.T) {
+	cursor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"data":[{"eventTime":"2026-11-01T00:00:00Z","product":"cursor","pricing":{"currency":"USD","contracted":"NaN"}}],"pagination":{"hasMore":false}}`)
+	}))
+	defer cursor.Close()
+	anth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"data":[{"starting_at":"2026-11-01T00:00:00Z","ending_at":"2026-11-02T00:00:00Z","group":{"product":"chat"},
+			"cost":{"amount":"Infinity","currency":"USD"}}],"has_more":false,"data_refreshed_at":"2026-12-11T00:00:00Z"}`)
+	}))
+	defer anth.Close()
+	for _, src := range []Source{cursorSource{"k", cursor.URL}, newAnthropicSource("k", anth.URL)} {
+		if _, err := src.Spend(context.Background(), testWindow); err == nil || !strings.Contains(err.Error(), "unreadable amount") {
+			t.Errorf("%s: err = %v", src.Vendor(), err)
+		}
 	}
 }
