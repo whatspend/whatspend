@@ -1,0 +1,9 @@
+/whatspend
+/dist/
+# Written by scripts/licenses.sh at release time.
+/THIRD_PARTY_LICENSES.txt
+# Private working notes: business plan, research, drafts, agent setup.
+CLAUDE.local.md
+.claude/
+research/
+marketing/

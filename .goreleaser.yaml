@@ -1,0 +1,95 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+version: 2
+
+project_name: whatspend
+
+before:
+  hooks:
+    # Fails the release if go.mod or go.sum is out of date.
+    - go mod tidy -diff
+    - sh scripts/licenses.sh
+
+builds:
+  - id: whatspend
+    main: .
+    binary: whatspend
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+      - linux
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      # Keeps the build machine's file paths out of the binaries.
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - id: default
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    # Without these, tar headers carry the build machine's user name and uid.
+    builds_info:
+      owner: root
+      group: root
+    files:
+      - src: LICENSE
+        info: &root
+          owner: root
+          group: root
+      - src: README.md
+        info: *root
+      - src: THIRD_PARTY_LICENSES.txt
+        info: *root
+
+checksum:
+  name_template: "{{ .ProjectName }}_{{ .Version }}_checksums.txt"
+  algorithm: sha256
+
+changelog:
+  # "git" lists only commit hash and subject; the other sources add author
+  # names, emails or usernames to the public release notes.
+  use: git
+  format: "{{ .SHA }} {{ .Message }}"
+  sort: asc
+
+release:
+  github:
+    owner: whatspend
+    name: whatspend
+  prerelease: auto
+
+homebrew_casks:
+  - name: whatspend
+    binaries:
+      - whatspend
+    homepage: "https://github.com/whatspend/whatspend"
+    description: "Explain AWS, Anthropic, OpenAI and Cursor spend, and find idle AWS resources"
+    directory: Casks
+    commit_author:
+      name: WhatSpend
+      email: whatspend@users.noreply.github.com
+    commit_msg_template: "Update {{ .ProjectName }} to {{ .Tag }}"
+    # Prerelease tags (v1.2.0-rc.1) are released on GitHub but not pushed to the tap.
+    skip_upload: auto
+    repository:
+      owner: whatspend
+      name: homebrew-tap
+      git:
+        url: "git@github.com:whatspend/homebrew-tap.git"
+        private_key: "{{ .Env.HOMEBREW_TAP_DEPLOY_KEY }}"
+    # The binary is not signed or notarized, so Gatekeeper may refuse to run it
+    # while it carries the quarantine attribute Homebrew sets on downloads.
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/whatspend"]
+          end

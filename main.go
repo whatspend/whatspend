@@ -1,0 +1,395 @@
+// Command whatspend explains what a team spends on AWS and on AI and
+// coding tools in plain words, and lists AWS resources that cost money
+// without doing anything. It makes read-only calls only.
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"runtime/debug"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
+	"github.com/aws/aws-sdk-go-v2/service/costexplorer"
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	elb "github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2"
+)
+
+const usage = `whatspend explains where the money goes and finds wasted spend. Read-only.
+
+  whatspend bill    where the money goes and what changed in the last 4 weeks
+  whatspend waste   AWS resources that cost money without doing anything
+  whatspend policy  print the read-only IAM policy for AWS
+  whatspend version print the version
+
+"bill" reads every vendor it finds credentials for:
+
+` + vendorHelp + `
+
+On a Claude Console organization only an Admin API key can read costs,
+and it could also manage the organization; whatspend uses it only to
+read. Claude Enterprise organizations can use a read:analytics key
+instead. The AI vendors report usage charges only, so seat and
+subscription fees are not in the totals. AWS charges $0.01 for each Cost
+Explorer request; a bill usually takes four.
+
+Exit status: 0 on success, 1 if no report could be made, 2 with -strict
+when the report leaves something out.
+
+Run a command with -h for its options.`
+
+const vendorHelp = `  aws        the standard AWS credential chain, or -profile
+  anthropic  ANTHROPIC_ADMIN_KEY  Admin API key from the Claude Console,
+                                  or a read:analytics key (Claude Enterprise)
+  openai     OPENAI_ADMIN_KEY     admin key from the organization settings
+  cursor     CURSOR_API_KEY       team API key with read access`
+
+// The complete set of API actions the tool uses.
+const policy = `{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": [
+      "ce:GetCostAndUsage",
+      "ec2:DescribeRegions",
+      "ec2:DescribeVolumes",
+      "ec2:DescribeInstances",
+      "ec2:DescribeAddresses",
+      "ec2:DescribeNatGateways",
+      "elasticloadbalancing:DescribeLoadBalancers",
+      "elasticloadbalancing:DescribeTargetGroups",
+      "elasticloadbalancing:DescribeTargetHealth",
+      "elasticloadbalancing:DescribeListeners",
+      "cloudwatch:GetMetricStatistics",
+      "logs:DescribeLogGroups"
+    ],
+    "Resource": "*"
+  }]
+}`
+
+// version is set at release time with -ldflags "-X main.version=...".
+var version = "dev"
+
+// versionString falls back to the module version Go records, so a
+// binary from "go install ...@v0.1.0" reports 0.1.0 too.
+func versionString() string {
+	if version != "dev" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return strings.TrimPrefix(info.Main.Version, "v")
+	}
+	return version
+}
+
+// errPartial means the report was written but leaves something out.
+var errPartial = errors.New("the report leaves something out")
+
+// errUsage means the flags were wrong; the flag package has already said
+// how. It exits 1, not the 2 that flag.ExitOnError uses, because 2 means
+// a partial report.
+var errUsage = errors.New("bad usage")
+
+func main() {
+	err := run(os.Args[1:])
+	switch {
+	case errors.Is(err, flag.ErrHelp):
+	case errors.Is(err, errPartial):
+		os.Exit(2)
+	case errors.Is(err, errUsage):
+		os.Exit(1)
+	case err != nil:
+		fmt.Fprintln(os.Stderr, "whatspend:", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	if len(args) == 0 {
+		fmt.Println(usage)
+		return nil
+	}
+	switch args[0] {
+	case "bill":
+		return runBill(args[1:])
+	case "waste":
+		return runWaste(args[1:])
+	case "policy":
+		fmt.Println(policy)
+		return nil
+	case "version", "-v", "--version":
+		fmt.Println("whatspend", versionString())
+		return nil
+	case "-h", "--help", "help":
+		fmt.Println(usage)
+		return nil
+	}
+	return fmt.Errorf("unknown command %q\n\n%s", args[0], usage)
+}
+
+// common holds the flags every command shares.
+type common struct {
+	profile, format *string
+	strict          *bool
+}
+
+func commonFlags(fs *flag.FlagSet) common {
+	return common{
+		profile: fs.String("profile", "", "AWS profile to use (default: the standard credential chain)"),
+		format:  fs.String("format", "text", "output format: text, md or json"),
+		strict:  fs.Bool("strict", false, "exit with status 2 if anything could not be read"),
+	}
+}
+
+// parse reads the flags and checks them before anything is fetched.
+func (c common) parse(fs *flag.FlagSet, args []string) error {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		return errUsage
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q: options go before it, as in -format md", fs.Arg(0))
+	}
+	if f := *c.format; f != "text" && f != "md" && f != "json" {
+		return fmt.Errorf("unknown format %q: use text, md or json", f)
+	}
+	return nil
+}
+
+func (c common) load(ctx context.Context, extra ...func(*config.LoadOptions) error) (aws.Config, error) {
+	opts := []func(*config.LoadOptions) error{
+		config.WithAssumeRoleCredentialOptions(func(o *stscreds.AssumeRoleOptions) { o.TokenProvider = mfaCode }),
+	}
+	if *c.profile != "" {
+		opts = append(opts, config.WithSharedConfigProfile(*c.profile))
+	}
+	return config.LoadDefaultConfig(ctx, append(opts, extra...)...)
+}
+
+// mfaCode asks for an MFA code, for profiles that need one. The prompt
+// goes to stderr so it never mixes with the report.
+func mfaCode() (string, error) {
+	fmt.Fprint(os.Stderr, "MFA code: ")
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	if line = strings.TrimSpace(line); line != "" {
+		return line, nil
+	}
+	if err == nil {
+		err = errors.New("no MFA code given")
+	}
+	return "", err
+}
+
+// finish handles what could not be read once the report is out. When
+// the report goes to a file or another program, warnings are repeated on
+// stderr so they show in logs.
+func finish(c common, warnings []string) error {
+	if len(warnings) == 0 {
+		return nil
+	}
+	if fi, err := os.Stdout.Stat(); err != nil || fi.Mode()&os.ModeCharDevice == 0 {
+		for _, w := range warnings {
+			fmt.Fprintln(os.Stderr, "whatspend: warning:", w)
+		}
+	}
+	if *c.strict {
+		return errPartial
+	}
+	return nil
+}
+
+func runBill(args []string) error {
+	fs := flag.NewFlagSet("bill", flag.ContinueOnError)
+	c := commonFlags(fs)
+	vendors := fs.String("vendors", "", "comma-separated vendors to read: aws, anthropic, openai, cursor (default: every one with credentials)")
+	if err := c.parse(fs, args); err != nil {
+		return err
+	}
+
+	ctx := context.Background()
+	sources, err := billSources(ctx, c, *vendors)
+	if err != nil {
+		return err
+	}
+	bill, err := fetchBill(ctx, sources, time.Now())
+	if err != nil {
+		return err
+	}
+	if err := bill.write(os.Stdout, *c.format); err != nil {
+		return err
+	}
+	return finish(c, bill.Warnings)
+}
+
+// brokenSource stands in for a vendor whose setup failed, so the bill
+// names it instead of quietly leaving it out.
+type brokenSource struct {
+	vendor string
+	err    error
+}
+
+func (b brokenSource) Vendor() string { return b.vendor }
+
+func (b brokenSource) Spend(context.Context, window) (spend, error) { return spend{}, b.err }
+
+// billSources builds the vendors to read. With no list it takes every
+// vendor that is set up; a vendor named in the list must have its key.
+func billSources(ctx context.Context, c common, list string) ([]Source, error) {
+	known := []string{"aws", "anthropic", "openai", "cursor"}
+	want := map[string]bool{}
+	for _, v := range strings.Split(list, ",") {
+		if v = strings.ToLower(strings.TrimSpace(v)); v == "" {
+			continue
+		}
+		if !slices.Contains(known, v) {
+			return nil, fmt.Errorf("unknown vendor %q: use aws, anthropic, openai or cursor", v)
+		}
+		want[v] = true
+	}
+	auto := len(want) == 0
+
+	var out []Source
+	if auto || want["aws"] {
+		// Cost Explorer is global; the SDK picks its endpoint for the
+		// partition. A region is still needed to sign in through roles.
+		cfg, err := c.load(ctx, config.WithDefaultRegion("us-east-1"))
+		switch {
+		case err != nil:
+			out = append(out, brokenSource{"AWS", err})
+		case !auto || *c.profile != "" || awsConfigured(ctx, cfg):
+			out = append(out, awsSource{costexplorer.NewFromConfig(cfg)})
+		}
+	}
+	for _, v := range []struct {
+		name, env string
+		source    func(key string) Source
+	}{
+		{"anthropic", "ANTHROPIC_ADMIN_KEY", func(key string) Source { return newAnthropicSource(key, anthropicAPI) }},
+		{"openai", "OPENAI_ADMIN_KEY", func(key string) Source { return openaiSource{key, "https://api.openai.com"} }},
+		{"cursor", "CURSOR_API_KEY", func(key string) Source { return cursorSource{key, "https://api.cursor.com"} }},
+	} {
+		key := strings.TrimSpace(os.Getenv(v.env))
+		switch {
+		case key != "" && (auto || want[v.name]):
+			out = append(out, v.source(key))
+		case want[v.name]:
+			return nil, fmt.Errorf("%s: set %s", v.name, v.env)
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no vendor credentials found. Set up at least one:\n\n" + vendorHelp)
+	}
+	return out, nil
+}
+
+// awsConfigured reports whether AWS credentials are set up. It goes by
+// where they would come from rather than fetching them, so an expired
+// login shows up as a warning instead of AWS quietly dropping out. Only
+// the instance role, which every machine could have, needs a quick look.
+func awsConfigured(ctx context.Context, cfg aws.Config) bool {
+	if cfg.Credentials == nil {
+		return false
+	}
+	if p, ok := cfg.Credentials.(aws.CredentialProviderSource); ok {
+		for _, s := range p.ProviderSources() {
+			if s != aws.CredentialSourceIMDS {
+				return true
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	_, err := cfg.Credentials.Retrieve(ctx)
+	return err == nil
+}
+
+func runWaste(args []string) error {
+	fs := flag.NewFlagSet("waste", flag.ContinueOnError)
+	c := commonFlags(fs)
+	regionsFlag := fs.String("regions", "", `comma-separated regions, or "all" (default: the profile's region)`)
+	minUSD := fs.Float64("min", 1, "hide items worth less than this many dollars a month")
+	if err := c.parse(fs, args); err != nil {
+		return err
+	}
+
+	ctx := context.Background()
+	var extra []func(*config.LoadOptions) error
+	if *regionsFlag != "" {
+		// Regions are named, so any region will do for signing in.
+		extra = append(extra, config.WithDefaultRegion("us-east-1"))
+	}
+	cfg, err := c.load(ctx, extra...)
+	if err != nil {
+		return err
+	}
+	regions, err := resolveRegions(ctx, cfg, *regionsFlag)
+	if err != nil {
+		return err
+	}
+
+	now := time.Now()
+	var findings []Finding
+	var warnings []string
+	ran := 0
+	for _, region := range regions {
+		rc := cfg.Copy()
+		rc.Region = region
+		found, ws, n := scanRegion(ctx, clients{
+			ec2:  ec2.NewFromConfig(rc),
+			cw:   cloudwatch.NewFromConfig(rc),
+			elb:  elb.NewFromConfig(rc),
+			logs: cloudwatchlogs.NewFromConfig(rc),
+		}, region, now)
+		findings = append(findings, found...)
+		warnings = append(warnings, ws...)
+		ran += n
+	}
+
+	if err := buildReport(findings, warnings, *minUSD).write(os.Stdout, *c.format); err != nil {
+		return err
+	}
+	err = finish(c, warnings)
+	if ran == 0 {
+		return errors.New("no check could run; see the warnings")
+	}
+	return err
+}
+
+func resolveRegions(ctx context.Context, cfg aws.Config, flagValue string) ([]string, error) {
+	switch flagValue {
+	case "":
+		if cfg.Region == "" {
+			return nil, fmt.Errorf("no region configured: pass -regions")
+		}
+		return []string{cfg.Region}, nil
+	case "all":
+		resp, err := ec2.NewFromConfig(cfg).DescribeRegions(ctx, &ec2.DescribeRegionsInput{})
+		if err != nil {
+			return nil, err
+		}
+		var out []string
+		for _, r := range resp.Regions {
+			out = append(out, aws.ToString(r.RegionName))
+		}
+		return out, nil
+	}
+	var out []string
+	for _, r := range strings.Split(flagValue, ",") {
+		if r = strings.ToLower(strings.TrimSpace(r)); r != "" && !slices.Contains(out, r) {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
