@@ -80,9 +80,12 @@ vendors. Without it, `bill` reads every vendor it finds credentials for.
 
 whatspend only reads. Give it the narrowest credential each vendor offers.
 
-**AWS.** whatspend uses the standard AWS credential chain (environment
-variables, `~/.aws` profiles, SSO, roles, instance roles), or the profile
-given with `-profile`. Profiles that need an MFA code prompt for one.
+**AWS.** whatspend uses your AWS CLI sign-in: pass `-profile NAME` with
+one of your profiles (`aws configure list-profiles` lists them; `aws
+configure sso` sets one up), or leave it out to use `AWS_PROFILE`, the
+default profile, environment variables or an instance role. Profiles that
+need an MFA code prompt for one; when an SSO sign-in has expired, whatspend
+says which `aws sso login` command to run.
 `whatspend policy` prints an IAM policy with every action whatspend uses,
 all of them read-only.
 
@@ -135,7 +138,9 @@ your key somewhere else.
 AWS figures are amortized: upfront payments for Savings Plans and Reserved
 Instances are spread over the days they cover, the way they are used.
 Credits and refunds are left out, so the figures show what you use rather
-than what a credit covered.
+than what a credit covered. Tax is left out too: it follows usage rather
+than explaining it, and AWS settles it once a month, so comparing a
+closed month's tax with an open month's would read as a change in spend.
 
 The AI vendors report usage charges only. **Seat and subscription fees are
 not in the totals.**

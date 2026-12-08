@@ -364,7 +364,7 @@ func (broken) DescribeLogGroups(context.Context, *cloudwatchlogs.DescribeLogGrou
 }
 
 func TestNothingCouldRun(t *testing.T) {
-	findings, warnings, ran := scanRegion(context.Background(), clients{broken{}, fakeCW{}, broken{}, broken{}}, "us-east-1", now)
+	findings, warnings, ran := scanRegion(context.Background(), clients{ec2: broken{}, cw: fakeCW{}, elb: broken{}, logs: broken{}}, "us-east-1", now)
 	if ran != 0 || len(findings) != 0 || len(warnings) != len(checks) {
 		t.Fatalf("ran %d, %d findings, warnings %v", ran, len(findings), warnings)
 	}

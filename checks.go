@@ -51,10 +51,11 @@ type logsAPI interface {
 }
 
 type clients struct {
-	ec2  ec2API
-	cw   cwAPI
-	elb  elbAPI
-	logs logsAPI
+	ec2     ec2API
+	cw      cwAPI
+	elb     elbAPI
+	logs    logsAPI
+	profile string // named in error messages
 }
 
 type check struct {
@@ -111,9 +112,9 @@ func scanRegion(ctx context.Context, c clients, region string, now time.Time) (f
 		switch {
 		case err == nil:
 		case errors.As(err, &p):
-			warnings = append(warnings, fmt.Sprintf("%s: %s: %v", region, ch.name, err))
+			warnings = append(warnings, fmt.Sprintf("%s: %s: %d resources could not be checked: %v", region, ch.name, p.missed, explainAWS(p.first, c.profile)))
 		default:
-			warnings = append(warnings, fmt.Sprintf("%s: skipped %s: %v", region, ch.name, err))
+			warnings = append(warnings, fmt.Sprintf("%s: skipped %s: %v", region, ch.name, explainAWS(err, c.profile)))
 			continue
 		}
 		ran++

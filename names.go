@@ -61,6 +61,9 @@ var (
 	regionPrefix = regexp.MustCompile(`^([A-Z]{2,3}\d?)-`)
 	// A region code AWS adds later still has this shape.
 	newRegion = regexp.MustCompile(`^[A-Z]{2,3}\d$`)
+	// A region code repeated inside a Marketplace dimension, as in
+	// "MP:USE1_cache_write_tokens-Units".
+	marketplaceRegion = regexp.MustCompile(`^[A-Z]{2,3}\d_`)
 )
 
 const cloudFront = "Amazon CloudFront"
@@ -96,6 +99,8 @@ var usagePatterns = []usagePattern{
 	{contains: "DataTransfer-Regional-Bytes", text: "data moved between availability zones"},
 	{contains: "AWS-Out-Bytes", text: "data sent to another region"},
 	{contains: "AWS-In-Bytes", text: "data received from another region"},
+	{contains: "VpcPeering-Out-Bytes", text: "data sent over VPC peering"},
+	{contains: "VpcPeering-In-Bytes", text: "data received over VPC peering"},
 	{contains: "BoxUsage", text: "on-demand servers", suffixAfter: ":"},
 	{contains: "SpotUsage", text: "spot servers", suffixAfter: ":"},
 	{contains: "EBS:VolumeUsage", text: "disk storage", suffixAfter: "."},
@@ -137,6 +142,13 @@ var usagePatterns = []usagePattern{
 // service is the Cost Explorer service the usage belongs to. Unrecognised
 // types come back unchanged so nothing is hidden.
 func describeUsage(service, usageType string) string {
+	switch {
+	case usageType == "NoUsageType":
+		// Cost Explorer's name for a charge that has no usage type.
+		return "no further detail from AWS"
+	case usageType == "Dollar" && strings.HasPrefix(service, "AWS Support"):
+		return "support fee"
+	}
 	rest, region := usageType, ""
 	if m := regionPrefix.FindStringSubmatch(usageType); m != nil {
 		areas := regionCodes
@@ -150,6 +162,19 @@ func describeUsage(service, usageType string) string {
 		if ok {
 			rest, region = usageType[len(m[0]):], name
 		}
+	}
+	// AWS Marketplace usage is "MP:" and the seller's own dimension name,
+	// sometimes with a region code of its own and a "-Units" ending.
+	if dim, ok := strings.CutPrefix(rest, "MP:"); ok {
+		if m := marketplaceRegion.FindString(dim); m != "" {
+			dim = dim[len(m):]
+		}
+		dim = strings.ReplaceAll(strings.TrimSuffix(dim, "-Units"), "_", " ")
+		text := "Marketplace usage: " + dim
+		if region != "" {
+			text += ", " + region
+		}
+		return text
 	}
 	for _, p := range usagePatterns {
 		if p.service != "" && p.service != service {

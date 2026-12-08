@@ -26,34 +26,72 @@ import (
 	elb "github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2"
 )
 
-const usage = `whatspend explains where the money goes and finds wasted spend. Read-only.
+const usage = `whatspend explains where your money goes and finds wasted spend. It only
+reads; it never changes anything.
 
-  whatspend bill    where the money goes and what changed in the last 4 weeks
-  whatspend waste   AWS resources that cost money without doing anything
-  whatspend policy  print the read-only IAM policy for AWS
-  whatspend version print the version
+Start with AWS. whatspend uses your AWS CLI sign-in:
 
-"bill" reads every vendor it finds credentials for:
+  whatspend bill -profile NAME
+      what you spent in the last 4 weeks, what changed and since when
+  whatspend waste -profile NAME -regions all
+      resources that cost money without doing anything
 
-` + vendorHelp + `
+  NAME is one of your AWS CLI profiles ("aws configure list-profiles" lists
+  them). Leave -profile out to use AWS_PROFILE or the default profile. For
+  an AWS Organization, use the management (payer) account to see every
+  account. Cost Explorer must be turned on in the account; it is once anyone
+  has opened it in the AWS console. AWS charges $0.01 per Cost Explorer
+  request, and a bill makes about four.
 
-On a Claude Console organization only an Admin API key can read costs,
-and it could also manage the organization; whatspend uses it only to
-read. Claude Enterprise organizations can use a read:analytics key
-instead. The AI vendors report usage charges only, so seat and
-subscription fees are not in the totals. AWS charges $0.01 for each Cost
-Explorer request; a bill usually takes four.
+Commands:
+
+  bill     where the money goes and what changed in the last 4 weeks
+  waste    AWS resources that cost money without doing anything
+  policy   print a read-only IAM policy with every call whatspend makes
+  version  print the version
+
+AI and coding tools: bill also reads these when their key is set (pick
+vendors with -vendors aws,anthropic,openai,cursor):
+
+` + aiVendorHelp + `
+
+  A Claude Console Admin key could also manage the organization; whatspend
+  only reads with it. These vendors report usage charges only, so seat and
+  subscription fees are not in the totals.
 
 Exit status: 0 on success, 1 if no report could be made, 2 with -strict
 when the report leaves something out.
 
-Run a command with -h for its options.`
+"whatspend bill -h" and "whatspend waste -h" list every option.`
 
-const vendorHelp = `  aws        the standard AWS credential chain, or -profile
-  anthropic  ANTHROPIC_ADMIN_KEY  Admin API key from the Claude Console,
-                                  or a read:analytics key (Claude Enterprise)
-  openai     OPENAI_ADMIN_KEY     admin key from the organization settings
-  cursor     CURSOR_API_KEY       team API key with read access`
+const aiVendorHelp = `  ANTHROPIC_ADMIN_KEY  Admin API key from the Claude Console, or a
+                       read:analytics key (Claude Enterprise)
+  OPENAI_ADMIN_KEY     admin key from the OpenAI organization settings
+  CURSOR_API_KEY       Cursor team API key with read access`
+
+const billHelp = `Usage: whatspend bill [options]
+
+What you spent in the last 4 weeks, what changed against the 4 weeks before,
+and since when. Reads AWS through your AWS CLI sign-in, and Anthropic,
+OpenAI and Cursor when their keys are set ("whatspend -h" lists them).
+
+Examples:
+
+  whatspend bill -profile NAME          AWS, plus any AI vendor with a key
+  whatspend bill -vendors aws -profile NAME
+  whatspend bill -vendors openai,cursor -format md`
+
+const wasteHelp = `Usage: whatspend waste [options]
+
+AWS resources that cost money without doing anything: unattached disks,
+idle load balancers and NAT gateways, unused public IPs, stopped servers
+with disks, log groups kept forever. Reads the account the credentials
+belong to, in the regions you name.
+
+Examples:
+
+  whatspend waste -profile NAME -regions all
+  whatspend waste -profile NAME -regions us-east-1,eu-west-1 -min 5`
 
 // The complete set of API actions the tool uses.
 const policy = `{
@@ -146,9 +184,18 @@ type common struct {
 
 func commonFlags(fs *flag.FlagSet) common {
 	return common{
-		profile: fs.String("profile", "", "AWS profile to use (default: the standard credential chain)"),
+		profile: fs.String("profile", "", "AWS CLI profile to use (default: AWS_PROFILE, else the default profile)"),
 		format:  fs.String("format", "text", "output format: text, md or json"),
 		strict:  fs.Bool("strict", false, "exit with status 2 if anything could not be read"),
+	}
+}
+
+// setHelp makes -h print the command's own help and examples above its
+// options.
+func setHelp(fs *flag.FlagSet, help string) {
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "%s\n\nOptions:\n\n", help)
+		fs.PrintDefaults()
 	}
 }
 
@@ -213,6 +260,7 @@ func finish(c common, warnings []string) error {
 
 func runBill(args []string) error {
 	fs := flag.NewFlagSet("bill", flag.ContinueOnError)
+	setHelp(fs, billHelp)
 	c := commonFlags(fs)
 	vendors := fs.String("vendors", "", "comma-separated vendors to read: aws, anthropic, openai, cursor (default: every one with credentials)")
 	if err := c.parse(fs, args); err != nil {
@@ -265,6 +313,7 @@ func billSources(ctx context.Context, c common, list string) ([]Source, error) {
 	if auto || want["aws"] {
 		// Cost Explorer is global; the SDK picks its endpoint for the
 		// partition. A region is still needed to sign in through roles.
+		profile := awsProfile(*c.profile)
 		cfg, err := c.load(ctx, config.WithDefaultRegion("us-east-1"))
 		configured := !auto || *c.profile != ""
 		if err == nil && !configured {
@@ -272,9 +321,9 @@ func billSources(ctx context.Context, c common, list string) ([]Source, error) {
 		}
 		switch {
 		case err != nil:
-			out = append(out, brokenSource{"AWS", err})
+			out = append(out, brokenSource{"AWS", explainAWS(err, profile)})
 		case configured:
-			out = append(out, awsSource{costexplorer.NewFromConfig(cfg)})
+			out = append(out, awsSource{costexplorer.NewFromConfig(cfg), profile})
 		}
 	}
 	for _, v := range []struct {
@@ -294,7 +343,8 @@ func billSources(ctx context.Context, c common, list string) ([]Source, error) {
 		}
 	}
 	if len(out) == 0 {
-		return nil, errors.New("no vendor credentials found. Set up at least one:\n\n" + vendorHelp)
+		return nil, errors.New("no vendor credentials found.\n\nFor AWS, " + profileChoice() +
+			".\n\nFor AI and coding tools, set one of these:\n\n" + aiVendorHelp)
 	}
 	return out, nil
 }
@@ -337,8 +387,9 @@ func awsConfigured(ctx context.Context, cfg aws.Config) (bool, error) {
 
 func runWaste(args []string) error {
 	fs := flag.NewFlagSet("waste", flag.ContinueOnError)
+	setHelp(fs, wasteHelp)
 	c := commonFlags(fs)
-	regionsFlag := fs.String("regions", "", `comma-separated regions, or "all" (default: the profile's region)`)
+	regionsFlag := fs.String("regions", "", `comma-separated AWS regions, or "all" for every region the account has enabled (default: the profile's region)`)
 	minUSD := fs.Float64("min", 1, "hide items worth less than this many dollars a month")
 	if err := c.parse(fs, args); err != nil {
 		return err
@@ -353,13 +404,22 @@ func runWaste(args []string) error {
 		// Regions are named, so any region will do for signing in.
 		extra = append(extra, config.WithDefaultRegion("us-east-1"))
 	}
+	profile := awsProfile(*c.profile)
 	cfg, err := c.load(ctx, extra...)
 	if err != nil {
-		return err
+		return explainAWS(err, profile)
+	}
+	// Signing in first turns a missing or expired login into one clear
+	// error, instead of the same failure repeated for every check.
+	if cfg.Credentials == nil {
+		return noAWSCredentials()
+	}
+	if _, err := cfg.Credentials.Retrieve(ctx); err != nil {
+		return explainAWS(err, profile)
 	}
 	regions, err := resolveRegions(ctx, cfg, *regionsFlag)
 	if err != nil {
-		return err
+		return explainAWS(err, profile)
 	}
 
 	now := time.Now()
@@ -370,10 +430,11 @@ func runWaste(args []string) error {
 		rc := cfg.Copy()
 		rc.Region = region
 		found, ws, n := scanRegion(ctx, clients{
-			ec2:  ec2.NewFromConfig(rc),
-			cw:   cloudwatch.NewFromConfig(rc),
-			elb:  elb.NewFromConfig(rc),
-			logs: cloudwatchlogs.NewFromConfig(rc),
+			ec2:     ec2.NewFromConfig(rc),
+			cw:      cloudwatch.NewFromConfig(rc),
+			elb:     elb.NewFromConfig(rc),
+			logs:    cloudwatchlogs.NewFromConfig(rc),
+			profile: profile,
 		}, region, now)
 		findings = append(findings, found...)
 		warnings = append(warnings, ws...)
@@ -397,7 +458,7 @@ func resolveRegions(ctx context.Context, cfg aws.Config, flagValue string) ([]st
 	switch flagValue {
 	case "":
 		if cfg.Region == "" {
-			return nil, fmt.Errorf("no region configured: pass -regions")
+			return nil, errors.New(`the AWS profile has no region: pass -regions all to check every region, or name them, as in -regions us-east-1,eu-west-1`)
 		}
 		return []string{cfg.Region}, nil
 	case "all":

@@ -17,7 +17,10 @@ type ceAPI interface {
 
 // awsSource reads AWS spend from Cost Explorer. A bill usually takes four
 // requests, which AWS charges $0.01 each; large accounts need more pages.
-type awsSource struct{ ce ceAPI }
+type awsSource struct {
+	ce      ceAPI
+	profile string // named in error messages
+}
 
 func (awsSource) Vendor() string { return "AWS" }
 
@@ -27,9 +30,12 @@ func (awsSource) Vendor() string { return "AWS" }
 const awsMetric = "AmortizedCost"
 
 // Credits and refunds are one-off adjustments that hide what was used.
+// Tax follows usage rather than explaining it, and it is settled once a
+// month, so a window holding a closed month's tax against one holding an
+// open month's would read as a change in spend.
 var noCredits = &cetypes.Expression{Not: &cetypes.Expression{Dimensions: &cetypes.DimensionValues{
 	Key:    cetypes.DimensionRecordType,
-	Values: []string{"Credit", "Refund"},
+	Values: []string{"Credit", "Refund", "Tax"},
 }}}
 
 func (a awsSource) query(ctx context.Context, start, end time.Time, g cetypes.Granularity, groupBy ...string) ([]cetypes.ResultByTime, error) {
@@ -62,6 +68,11 @@ func ceAmount(m map[string]cetypes.MetricValue) float64 {
 }
 
 func (a awsSource) Spend(ctx context.Context, w window) (spend, error) {
+	s, err := a.read(ctx, w)
+	return s, explainAWS(err, a.profile)
+}
+
+func (a awsSource) read(ctx context.Context, w window) (spend, error) {
 	cur, err := a.costs(ctx, w.curStart, w.end)
 	if err != nil {
 		return spend{}, err

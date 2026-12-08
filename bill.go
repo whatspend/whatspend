@@ -209,11 +209,12 @@ func fetchBill(ctx context.Context, sources []Source, now time.Time) (Bill, erro
 	wg.Wait()
 
 	u := vendorSpend{cur: map[usageKey]float64{}, prev: map[usageKey]float64{}, daily: dailySeries{}}
-	warnings, notes := []string{}, []string{}
+	warnings, notes, failed := []string{}, []string{}, []string{}
 	for i, s := range sources {
 		v := s.Vendor()
 		if errs[i] != nil {
 			warnings = append(warnings, clean(fmt.Sprintf("%s: left out: %v", v, errs[i])))
+			failed = append(failed, clean(fmt.Sprintf("%s: %v", v, errs[i])))
 			continue
 		}
 		sp := results[i]
@@ -237,8 +238,9 @@ func fetchBill(ctx context.Context, sources []Source, now time.Time) (Bill, erro
 			notes = append(notes, clean(v+": "+strings.TrimSuffix(n, ".")+"."))
 		}
 	}
-	if len(warnings) == len(sources) {
-		return Bill{}, errors.New(strings.Join(warnings, "; "))
+	// With nothing to report, "left out" would suggest there is a report.
+	if len(failed) == len(sources) {
+		return Bill{}, errors.New(strings.Join(failed, "; "))
 	}
 	b := buildBill(u, end)
 	b.Warnings, b.Notes = warnings, notes

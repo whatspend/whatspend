@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	billNote = "Credits and refunds are left out. The bill stops at the day before yesterday (UTC), because vendors take up to a day to finish billing a day; recent days can still change a little."
+	billNote = "Credits, refunds and tax are left out. The bill stops at the day before yesterday (UTC), because vendors take up to a day to finish billing a day; recent days can still change a little."
 	seatNote = "Anthropic, OpenAI and Cursor report usage charges only: seat and subscription fees are not in these totals."
 )
 

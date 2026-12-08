@@ -365,6 +365,12 @@ func TestDescribeUsage(t *testing.T) {
 		{"Amazon Simple Storage Service", "Requests-Tier1", "write and list requests"},
 		{"Amazon Elastic Load Balancing", "USE2-DataProcessing-Bytes", "load balancer data processed, Ohio"},
 		{"AmazonCloudWatch", "DataProcessing-Bytes", "logs ingested"},
+		{"AWS Lambda", "USE1-VpcPeering-In-Bytes", "data received over VPC peering, N. Virginia"},
+		{"Tax", "NoUsageType", "no further detail from AWS"},
+		{"AWS Support (Business)", "Dollar", "support fee"},
+		{"Some Marketplace Product", "MP:Overage-Units", "Marketplace usage: Overage"},
+		{"Tax", "USE1-MP:USE1_output_tokens-Units", "Marketplace usage: output tokens, N. Virginia"},
+		{"Some Service", "Dollar", "Dollar"},
 		{"Some Service", "Something-Nobody-Has-Mapped", "Something-Nobody-Has-Mapped"},
 		{"Some Service", "XYZ9-Something-Else", "XYZ9-Something-Else"},
 	} {
@@ -418,7 +424,7 @@ func (f *fakeCE) GetCostAndUsage(_ context.Context, in *costexplorer.GetCostAndU
 func TestAWSSource(t *testing.T) {
 	ce := &fakeCE{}
 	// Run during 11 December: the bill ends with 9 December.
-	b, err := fetchBill(context.Background(), []Source{awsSource{ce}}, billDay.Add(13*time.Hour))
+	b, err := fetchBill(context.Background(), []Source{awsSource{ce: ce}}, billDay.Add(13*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
