@@ -82,9 +82,8 @@ homebrew_casks:
     repository:
       owner: whatspend
       name: homebrew-tap
-      git:
-        url: "git@github.com:whatspend/homebrew-tap.git"
-        private_key: "{{ .Env.HOMEBREW_TAP_DEPLOY_KEY }}"
+      # From the release GitHub App; see .github/workflows/release.yml.
+      token: "{{ .Env.TAP_GITHUB_TOKEN }}"
     # The binary is not signed or notarized, so Gatekeeper may refuse to run it
     # while it carries the quarantine attribute Homebrew sets on downloads.
     hooks:

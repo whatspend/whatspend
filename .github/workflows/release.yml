@@ -23,15 +23,19 @@ jobs:
           # Release binaries are built without restoring a shared build cache.
           cache: false
 
-      # GoReleaser skips the tap push, without failing, when the key is empty.
-      - name: Check tap deploy key
-        env:
-          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
-        run: |
-          if [ -z "$HOMEBREW_TAP_DEPLOY_KEY" ]; then
-            echo "::error::Repository secret HOMEBREW_TAP_DEPLOY_KEY is not set"
-            exit 1
-          fi
+      # GITHUB_TOKEN cannot push to the tap, which is another repository, so
+      # the cask goes in with a token from the release GitHub App. Without
+      # the App's client ID and key this step fails before anything is
+      # published.
+      - name: Token for the tap
+        id: tap-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: whatspend
+          repositories: homebrew-tap
+          permission-contents: write
 
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
@@ -40,4 +44,4 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          TAP_GITHUB_TOKEN: ${{ steps.tap-token.outputs.token }}
