@@ -65,6 +65,9 @@ release:
     owner: whatspend
     name: whatspend
   prerelease: auto
+  # A re-run after the release was published (say the cask push failed)
+  # re-uploads the same files instead of stopping at the first one.
+  replace_existing_artifacts: true
 
 homebrew_casks:
   - name: whatspend
